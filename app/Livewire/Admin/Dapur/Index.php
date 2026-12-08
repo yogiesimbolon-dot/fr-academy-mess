@@ -136,6 +136,7 @@ class Index extends Component
 
         $allMenus = Menu::orderBy('nama_menu')->get();
         $allBahanBakus = BahanBaku::orderBy('nama_bahan')->get();
+        $satuanOptions = $this->getSatuanOptions($allBahanBakus->pluck('satuan'));
 
         $resepBahanList = collect();
         if ($this->isModalResepOpen && $this->activeMenuId) {
@@ -153,10 +154,85 @@ class Index extends Component
             }
         }
 
-        return view('livewire.admin.dapur.index', compact('bahanBakus', 'menus', 'rencanaHarians', 'allMenus', 'allBahanBakus', 'resepBahanList', 'ulasanList'));
+        return view('livewire.admin.dapur.index', compact('bahanBakus', 'menus', 'rencanaHarians', 'allMenus', 'allBahanBakus', 'satuanOptions', 'resepBahanList', 'ulasanList'));
     }
 
     public function formOpname() {}
+
+    /** @var array<string, string> */
+    private const DEFAULT_SATUAN_OPTIONS = [
+        'kg' => 'Kilogram (kg)',
+        'gram' => 'Gram (g)',
+        'liter' => 'Liter (L)',
+        'ml' => 'Mililiter (ml)',
+        'butir' => 'Butir',
+        'pcs' => 'Pcs / Buah',
+        'pak' => 'Pak',
+        'bks' => 'Bungkus (Bks)',
+        'sak' => 'Sak',
+        'sisir' => 'Sisir',
+        'ikat' => 'Ikat',
+        'ppn' => 'Papan (Ppn)',
+        'dus' => 'Dus',
+        'kaleng' => 'Kaleng',
+        'jerigen' => 'Jerigen',
+        'ktk' => 'Kotak (Ktk)',
+        'botol' => 'Botol (btl)',
+    ];
+
+    private const SATUAN_LAINNYA_VALUE = '__lainnya__';
+
+    /**
+     * @param  iterable<int, string|null>|null  $existingSatuans
+     * @return array<string, string>
+     */
+    private function getSatuanOptions(?iterable $existingSatuans = null): array
+    {
+        $options = self::DEFAULT_SATUAN_OPTIONS;
+        $knownLower = [];
+
+        foreach (array_keys($options) as $key) {
+            $knownLower[strtolower($key)] = $key;
+        }
+
+        if ($existingSatuans === null) {
+            $existingSatuans = BahanBaku::query()
+                ->whereNotNull('satuan')
+                ->where('satuan', '!=', '')
+                ->distinct()
+                ->orderBy('satuan')
+                ->pluck('satuan');
+        }
+
+        foreach ($existingSatuans as $satuan) {
+            $trimmed = trim((string) $satuan);
+            if ($trimmed === '' || $trimmed === self::SATUAN_LAINNYA_VALUE) {
+                continue;
+            }
+
+            $lower = strtolower($trimmed);
+            if (! isset($knownLower[$lower])) {
+                $options[$trimmed] = ucfirst($trimmed);
+                $knownLower[$lower] = $trimmed;
+            }
+        }
+
+        return $options;
+    }
+
+    private function resolveCanonicalSatuan(string $input): string
+    {
+        $trimmed = trim($input);
+        $lower = strtolower($trimmed);
+
+        foreach (array_keys($this->getSatuanOptions()) as $existingKey) {
+            if (strtolower($existingKey) === $lower) {
+                return $existingKey;
+            }
+        }
+
+        return $trimmed;
+    }
 
     // --- State & Methods untuk Modal Bahan Baku ---
     public $isModalOpen = false;
@@ -169,15 +245,26 @@ class Index extends Component
 
     public $satuan;
 
+    public string $satuan_custom = '';
+
     public $kategori_bahan = 'Kering';
 
     public $harga_satuan = 0;
 
     public $keterangan_volume;
 
+    public function updatedSatuan($value): void
+    {
+        if ($value !== self::SATUAN_LAINNYA_VALUE) {
+            $this->satuan_custom = '';
+            $this->resetErrorBag('satuan_custom');
+        }
+    }
+
     public function bukaModal()
     {
-        $this->reset(['editBahanId', 'nama_bahan', 'stok_saat_ini', 'satuan', 'kategori_bahan', 'harga_satuan', 'keterangan_volume']);
+        $this->reset(['editBahanId', 'nama_bahan', 'stok_saat_ini', 'satuan', 'satuan_custom', 'kategori_bahan', 'harga_satuan', 'keterangan_volume']);
+        $this->resetValidation();
         $this->kategori_bahan = 'Kering';
         $this->harga_satuan = 0;
         $this->isModalOpen = true;
@@ -186,10 +273,12 @@ class Index extends Component
     public function editBahan($id)
     {
         $bahan = BahanBaku::findOrFail($id);
+        $this->resetValidation();
         $this->editBahanId = $bahan->id;
         $this->nama_bahan = $bahan->nama_bahan;
         $this->stok_saat_ini = $bahan->stok;
-        $this->satuan = $bahan->satuan;
+        $this->satuan = $bahan->satuan ? $this->resolveCanonicalSatuan((string) $bahan->satuan) : '';
+        $this->satuan_custom = '';
         $this->kategori_bahan = $bahan->kategori_bahan;
         $this->harga_satuan = $bahan->harga_satuan;
         $this->keterangan_volume = $bahan->keterangan_volume;
@@ -204,19 +293,37 @@ class Index extends Component
 
     public function simpanBahan()
     {
-        $this->validate([
+        $rules = [
             'nama_bahan' => 'required|string|max:255',
             'stok_saat_ini' => 'required|numeric|min:0',
             'satuan' => 'required|string|max:50',
             'kategori_bahan' => 'required|in:Kering,Basah',
             'harga_satuan' => 'required|numeric|min:0',
             'keterangan_volume' => 'nullable|string|max:50',
-        ]);
+        ];
+
+        $messages = [
+            'satuan.required' => 'Pilih satuan terlebih dahulu.',
+            'satuan_custom.required' => 'Nama satuan baru wajib diisi.',
+            'satuan_custom.max' => 'Nama satuan maksimal 50 karakter.',
+            'satuan_custom.not_in' => 'Nama satuan tidak valid.',
+        ];
+
+        if ($this->satuan === self::SATUAN_LAINNYA_VALUE) {
+            $this->satuan_custom = trim($this->satuan_custom);
+            $rules['satuan_custom'] = 'required|string|max:50|not_in:'.self::SATUAN_LAINNYA_VALUE;
+        }
+
+        $this->validate($rules, $messages);
+
+        $satuanFinal = $this->satuan === self::SATUAN_LAINNYA_VALUE
+            ? $this->resolveCanonicalSatuan($this->satuan_custom)
+            : $this->resolveCanonicalSatuan((string) $this->satuan);
 
         $data = [
             'nama_bahan' => $this->nama_bahan,
             'stok' => $this->stok_saat_ini,
-            'satuan' => $this->satuan,
+            'satuan' => $satuanFinal,
             'kategori_bahan' => $this->kategori_bahan,
             'harga_satuan' => $this->harga_satuan,
             'keterangan_volume' => $this->keterangan_volume,
@@ -466,6 +573,12 @@ class Index extends Component
 
     public function hapusRencana($id)
     {
+        if (auth()->user()?->isReadOnly()) {
+            session()->flash('error', 'Anda tidak memiliki izin untuk menghapus rencana masak.');
+
+            return;
+        }
+
         $rencanaMenu = RencanaMenuHarian::find($id);
 
         if (! $rencanaMenu) {
@@ -475,13 +588,133 @@ class Index extends Component
         }
 
         if ($rencanaMenu->status !== 'menunggu') {
-            session()->flash('error', 'Hanya rencana yang belum dimulai yang dapat dihapus.');
+            session()->flash('error', 'Hanya rencana yang belum dimulai yang dapat dihapus langsung. Hubungi Superadmin untuk menghapus rencana yang sudah berjalan/selesai.');
 
             return;
         }
 
         $rencanaMenu->delete();
         session()->flash('success', 'Rencana masak berhasil dihapus.');
+    }
+
+    // --- State & Methods untuk Modal Hapus Rencana Berjalan/Selesai (Khusus Superadmin) ---
+    public bool $isModalHapusRencanaOpen = false;
+
+    public ?int $hapusRencanaId = null;
+
+    public string $hapusRencanaNamaMenu = '';
+
+    public string $hapusRencanaTanggal = '';
+
+    public string $hapusRencanaStatus = '';
+
+    public int $hapusRencanaJumlahUlasan = 0;
+
+    /** @var array<int, array{nama_bahan: string, jumlah_dipotong: float, satuan: string}> */
+    public array $hapusRencanaPotonganStok = [];
+
+    public bool $kembalikanStokSaatHapus = false;
+
+    public function bukaModalHapusRencana(int $id): void
+    {
+        if (! auth()->user()?->hasRole('Superadmin')) {
+            session()->flash('error', 'Akses ditolak. Hanya Superadmin yang dapat menghapus rencana yang sudah berjalan atau selesai.');
+
+            return;
+        }
+
+        $rencanaMenu = RencanaMenuHarian::with(['menu', 'feedbackMasakans', 'pemotonganStoks.bahanBaku'])->find($id);
+
+        if (! $rencanaMenu) {
+            session()->flash('error', 'Data Rencana Menu tidak ditemukan.');
+
+            return;
+        }
+
+        $this->hapusRencanaId = $rencanaMenu->id;
+        $this->hapusRencanaNamaMenu = $rencanaMenu->menu?->nama_menu ?? 'Menu Terhapus';
+        $this->hapusRencanaTanggal = Carbon::parse($rencanaMenu->tanggal)->format('d M Y');
+        $this->hapusRencanaStatus = (string) $rencanaMenu->status;
+        $this->hapusRencanaJumlahUlasan = $rencanaMenu->feedbackMasakans->count();
+        $this->hapusRencanaPotonganStok = $rencanaMenu->pemotonganStoks
+            ->map(function (PemotonganStok $log): array {
+                return [
+                    'nama_bahan' => $log->bahanBaku?->nama_bahan ?? 'Bahan Terhapus',
+                    'jumlah_dipotong' => (float) $log->jumlah_dipotong,
+                    'satuan' => $log->bahanBaku?->satuan ?? '',
+                ];
+            })
+            ->values()
+            ->all();
+        $this->kembalikanStokSaatHapus = false;
+        $this->isModalHapusRencanaOpen = true;
+    }
+
+    public function tutupModalHapusRencana(): void
+    {
+        $this->reset([
+            'isModalHapusRencanaOpen',
+            'hapusRencanaId',
+            'hapusRencanaNamaMenu',
+            'hapusRencanaTanggal',
+            'hapusRencanaStatus',
+            'hapusRencanaJumlahUlasan',
+            'hapusRencanaPotonganStok',
+            'kembalikanStokSaatHapus',
+        ]);
+    }
+
+    public function konfirmasiHapusRencana(): void
+    {
+        if (! auth()->user()?->hasRole('Superadmin')) {
+            session()->flash('error', 'Akses ditolak. Hanya Superadmin yang dapat menghapus rencana ini.');
+            $this->tutupModalHapusRencana();
+
+            return;
+        }
+
+        if (! $this->hapusRencanaId) {
+            $this->tutupModalHapusRencana();
+
+            return;
+        }
+
+        $rencanaMenu = RencanaMenuHarian::with(['pemotonganStoks', 'feedbackMasakans'])->find($this->hapusRencanaId);
+
+        if (! $rencanaMenu) {
+            session()->flash('error', 'Data Rencana Menu tidak ditemukan.');
+            $this->tutupModalHapusRencana();
+
+            return;
+        }
+
+        $kembalikanStok = $this->kembalikanStokSaatHapus;
+        $adaStokDikembalikan = false;
+
+        DB::transaction(function () use ($rencanaMenu, $kembalikanStok, &$adaStokDikembalikan): void {
+            if ($kembalikanStok && $rencanaMenu->pemotonganStoks->isNotEmpty()) {
+                foreach ($rencanaMenu->pemotonganStoks as $log) {
+                    $bahan = BahanBaku::lockForUpdate()->find($log->bahan_baku_id);
+                    if ($bahan) {
+                        $bahan->stok = round((float) $bahan->stok + (float) $log->jumlah_dipotong, 3);
+                        $bahan->save();
+                        $adaStokDikembalikan = true;
+                    }
+                }
+            }
+
+            $rencanaMenu->pemotonganStoks()->delete();
+            $rencanaMenu->feedbackMasakans()->delete();
+            $rencanaMenu->delete();
+        });
+
+        $this->tutupModalHapusRencana();
+
+        if ($adaStokDikembalikan) {
+            session()->flash('success', 'Rencana masak berhasil dihapus dan stok bahan baku yang terpotong telah dikembalikan ke gudang.');
+        } else {
+            session()->flash('success', 'Rencana masak berhasil dihapus beserta log & ulasannya.');
+        }
     }
 
     public function mulaiMasak($id)
